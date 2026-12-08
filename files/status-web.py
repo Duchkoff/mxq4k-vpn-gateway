@@ -385,7 +385,8 @@ def fetch_sub_sync(url):
     url = url.strip()
     text = None
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Happ/1.0", "x-hwid": get_hwid()})
+        # USER_AGENT из белого списка клиентов подписок; значение проверено на панели.
+        req = urllib.request.Request(url, headers={"User-Agent": "v2rayNG/1.8.5", "x-hwid": get_hwid()})
         with urllib.request.urlopen(req, timeout=20) as r:
             text = r.read(4 * 1024 * 1024 + 1).decode("utf-8", "ignore")
         if len(text) > 4 * 1024 * 1024:
