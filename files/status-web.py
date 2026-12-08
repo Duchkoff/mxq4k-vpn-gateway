@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 import subprocess, http.server, socketserver, json, urllib.parse, urllib.request, base64, os, re, uuid, socket, time, threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 XRAY_CFG = "/usr/local/etc/xray/config.json"
 SERVERS = "/usr/local/etc/xray/servers.json"
 SUBS = "/usr/local/etc/xray/subs.json"
 ACTIVE = "/usr/local/etc/xray/active"
 HWID_FILE = "/usr/local/etc/xray/hwid"
+AUTO_SPEED = "/usr/local/etc/xray/auto-speed"
+SPEED_URL = "https://speed.cloudflare.com/__down?bytes=3000000"
 
 JOBS = {}          # job_name -> (status_text, done)
 JOBS_LOCK = threading.Lock()
 APPLY_LOCK = threading.Lock()
 SUB_JOB_LOCK = threading.Lock()
 APPLY_JOB_LOCK = threading.Lock()
+SPEED_JOB_LOCK = threading.Lock()
 
 def sh(c):
     try:
@@ -127,10 +130,13 @@ def _test_and_apply(cfg):
         subprocess.run("systemctl enable xray && systemctl restart xray", shell=True, capture_output=True)
 
 # русские сервисы — ВСЕГДА напрямую (геоблоки: яндекс-музыка, банки и т.д.)
-RU_DIRECT = ["geosite:category-ru", "geosite:yandex", "geosite:vk", "geosite:ok", "geosite:mailru",
+RU_DIRECT = ["geosite:category-ru", "geosite:category-bank-ru", "geosite:tbank-ru",
+             "geosite:yandex", "geosite:vk", "geosite:ok", "geosite:mailru",
              "geosite:avito", "geosite:ozon", "geosite:wildberries", "geosite:kinopoisk",
-             "geosite:sberbank", "domain:avito.ru", "domain:avito.st",
-             "domain:tinkoff.ru", "domain:tinkoff.net", "domain:gosuslugi.ru"]
+             "geosite:sberbank", "domain:avito.ru", "domain:avito.st", "domain:itsaol.com",
+             "domain:tbank.ru", "domain:tinkoff.ru", "domain:tinkoff.net", "domain:tinkoff-osago.com",
+             "domain:alfabank.ru", "domain:alfabank.st", "domain:alfa.me", "domain:alfadirect.ru",
+             "domain:gosuslugi.ru"]
 # gemini/AI — на отдельный сервер (если в пуле есть сервер с GEMINI в имени)
 # Важно: приложение Gemini ходит не только на gemini.google.com, но и на аккаунты,
 # Google API, Firebase и статику — иначе часть трафика уходит в общий VPN или напрямую.
@@ -181,6 +187,18 @@ def save_routes(r):
     with open(tmp, "w") as f:
         json.dump(r, f)
     os.replace(tmp, ROUTES)
+
+def auto_speed_on():
+    try:
+        return open(AUTO_SPEED).read().strip() != "0"
+    except Exception:
+        return True
+
+def set_auto_speed(on):
+    tmp = AUTO_SPEED + ".tmp"
+    with open(tmp, "w") as f:
+        f.write("1" if on else "0")
+    os.replace(tmp, AUTO_SPEED)
 # заблокированное/замедленное — через VPN в режиме "обход" (youtube/игры/gemini вынесены в категории выше)
 BLOCKED_BASE = ["geosite:facebook", "geosite:instagram", "geosite:twitter",
                 "geosite:discord", "geosite:openai", "geosite:github", "geosite:spotify",
@@ -426,8 +444,10 @@ def fetch_sub_sync(url):
                     if key not in have:
                         item = {"name": remark or hy2["address"],
                                 "link": key, "hy2": hy2, "sub": url}
-                        if key in old_by_link and "ping" in old_by_link[key]:
-                            item["ping"] = old_by_link[key]["ping"]
+                        if key in old_by_link:
+                            for f in ("ping", "speed"):
+                                if f in old_by_link[key]:
+                                    item[f] = old_by_link[key][f]
                         fresh.append(item)
                         have.add(key)
                 continue
@@ -442,8 +462,10 @@ def fetch_sub_sync(url):
                 continue
             item = {"name": remark or ob2["settings"]["vnext"][0]["address"],
                     "link": key, "outbound": ob2, "sub": url}
-            if key in old_by_link and "ping" in old_by_link[key]:
-                item["ping"] = old_by_link[key]["ping"]
+            if key in old_by_link:
+                for f in ("ping", "speed"):
+                    if f in old_by_link[key]:
+                        item[f] = old_by_link[key][f]
             fresh.append(item)
             have.add(key)
         if not fresh:
@@ -457,8 +479,10 @@ def fetch_sub_sync(url):
                 continue
             s = parse_vless(l)
             s["sub"] = url
-            if l in old_by_link and "ping" in old_by_link[l]:
-                s["ping"] = old_by_link[l]["ping"]
+            if l in old_by_link:
+                for f in ("ping", "speed"):
+                    if f in old_by_link[l]:
+                        s[f] = old_by_link[l][f]
             fresh.append(s)
             have.add(l)
     if not fresh:
@@ -538,7 +562,11 @@ def fetch_sub_async(url):
 
 def job_status():
     with JOBS_LOCK:
-        return JOBS.get("sub") or JOBS.get("apply")
+        for k in ("speed", "sub", "apply", "ping"):
+            st = JOBS.get(k)
+            if st and not st[1]:
+                return st
+        return JOBS.get("apply") or JOBS.get("speed") or JOBS.get("sub") or JOBS.get("ping")
 
 def apply_async(label, action):
     if not APPLY_JOB_LOCK.acquire(False):
@@ -591,6 +619,123 @@ def ping_all_async():
         with JOBS_LOCK:
             JOBS["ping"] = ("OK: отвечают {}/{}".format(ok, len(servers)), True)
     threading.Thread(target=job, daemon=True).start()
+
+# ---------- скорость ----------
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+def wait_port(port, timeout=5):
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.3):
+                return True
+        except Exception:
+            time.sleep(0.15)
+    return False
+
+def speed_one(s, idx):
+    """Скачать тестовый файл через конкретный outbound. None — не измерить."""
+    if "hy2" in s:
+        return None  # hysteria2 идёт через sing-box, отдельный тест не поднимаем
+    plan = {}
+    ob = ob_for(s, "speed", plan)
+    frag = {"protocol": "freedom", "tag": "frag",
+            "settings": {"fragment": {"packets": "tlshello", "length": "50-100", "interval": "10-20"}}}
+    port = free_port()
+    cfg = {"log": {"loglevel": "warning"},
+           "dns": {"servers": ["127.0.0.1"]},
+           "inbounds": [{"listen": "127.0.0.1", "port": port, "protocol": "socks",
+                         "settings": {"udp": False}}],
+           "outbounds": [ob, frag],
+           "routing": {"domainStrategy": "AsIs", "rules": []}}
+    path = "/tmp/speed-%d.json" % idx
+    try:
+        with open(path, "w") as f:
+            json.dump(cfg, f, indent=1)
+        os.chmod(path, 0o600)
+        p = subprocess.Popen(["/opt/xray/xray", "run", "-c", path],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            if not wait_port(port, 5):
+                return None
+            r = subprocess.run(["curl", "-sS", "-m", "15", "-o", "/dev/null",
+                                "-w", "%{http_code} %{size_download} %{time_total}",
+                                "--socks5-hostname", "127.0.0.1:%d" % port, SPEED_URL],
+                               capture_output=True, text=True, timeout=22)
+            parts = r.stdout.split()
+            if r.returncode != 0 or len(parts) != 3:
+                return None
+            code, size, secs = parts[0], int(parts[1]), float(parts[2])
+            if code != "200" or size < 250000 or secs <= 0.05:
+                return None
+            return round(size * 8 / secs / 1e6, 1)
+        finally:
+            p.terminate()
+            try:
+                p.wait(timeout=5)
+            except Exception:
+                p.kill()
+    except Exception:
+        return None
+    finally:
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+
+def speed_all_async():
+    if not SPEED_JOB_LOCK.acquire(False):
+        return False
+    def job():
+        try:
+            servers = load_servers()
+            with JOBS_LOCK:
+                JOBS["speed"] = ("Проверяю доступность серверов...", False)
+            with ThreadPoolExecutor(max_workers=12) as ex:
+                pings = list(ex.map(ping_one, servers))
+            for s, p in zip(servers, pings):
+                s["ping"] = p
+                if "hy2" in s or p == "—":
+                    s["speed"] = None
+            save_servers(servers)
+            cand = [i for i, s in enumerate(servers) if "hy2" not in s and s.get("ping") != "—"]
+            total = len(cand)
+            if total:
+                with ThreadPoolExecutor(max_workers=3) as ex:
+                    futs = {ex.submit(speed_one, servers[i], i): i for i in cand}
+                    for n, f in enumerate(as_completed(futs), 1):
+                        i = futs[f]
+                        servers[i]["speed"] = f.result()
+                        with JOBS_LOCK:
+                            JOBS["speed"] = ("Скорость %d/%d: %s" % (n, total, servers[i]["name"]), False)
+                        save_servers(servers)
+            ok = [i for i, s in enumerate(servers) if isinstance(s.get("speed"), (int, float))]
+            msg = "OK: скорость измерена у %d/%d (доступно %d)" % (len(ok), len(servers), total)
+            if ok and auto_speed_on():
+                best = max(ok, key=lambda i: servers[i]["speed"])
+                act, mode = get_active()
+                if act >= 0 and best != act:
+                    with JOBS_LOCK:
+                        JOBS["speed"] = ("Переключаю на %s (%.1f Мбит/с)..." %
+                                         (servers[best]["name"], servers[best]["speed"]), False)
+                    started = apply_async("Переключаю на самый быстрый сервер...",
+                                          lambda: apply_server(best, mode))
+                    msg += ("; выбран " + servers[best]["name"]) if started else "; применение занято"
+            with JOBS_LOCK:
+                JOBS["speed"] = (msg, True)
+        except Exception as e:
+            with JOBS_LOCK:
+                JOBS["speed"] = ("Ошибка теста скорости: " + str(e), True)
+        finally:
+            SPEED_JOB_LOCK.release()
+    threading.Thread(target=job, daemon=True).start()
+    return True
 
 # ---------- page ----------
 
@@ -659,6 +804,9 @@ def page(msg="", msgok=True):
                      '<button class=primary name=use value="' + str(i) + ':full">Весь трафик</button>')
         if ping:
             right += '<span class=ping>' + esc(ping) + ' мс</span>'
+        speed = s.get("speed")
+        if isinstance(speed, (int, float)):
+            right += '<span class=speed>' + ("%.1f" % speed) + ' Мбит/с</span>'
         cards += ('<div class="' + cls + '"><div class=row><div><div class=srvname>' + esc(s["name"]) +
                   '</div><div class=srvaddr>' + esc(addr) + '</div></div>' +
                   '<form class="inline actions" method=post>' + right + '</form></div></div>')
@@ -670,6 +818,7 @@ def page(msg="", msgok=True):
 
     # category route selectors
     routes = load_routes()
+    auto_checked = " checked" if auto_speed_on() else ""
     cats_html = ""
     for cat in CATEGORIES:
         sel = '<select name="srv"><option value="-1">Авто (основной сервер)</option>'
@@ -678,6 +827,8 @@ def page(msg="", msgok=True):
             nm = esc(s["name"])
             if s.get("ping"):
                 nm += " · " + esc(str(s["ping"])) + " мс"
+            if isinstance(s.get("speed"), (int, float)):
+                nm += " · " + ("%.1f" % s["speed"]) + " Мбит/с"
             sel += '<option value="' + str(i) + '"' + cur_sel + '>' + nm + '</option>'
         sel += '</select>'
         cats_html += ('<div class=card><div class=catname>' +
@@ -721,6 +872,7 @@ h2{font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--mu);m
 .actions{display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end;align-items:center}
 .badge{background:rgba(63,185,80,.16);color:#7ee2a0;border:1px solid rgba(63,185,80,.4);border-radius:999px;padding:4px 11px;font-size:11px;font-weight:700;letter-spacing:.05em;white-space:nowrap}
 .ping{color:#7fd4c1;font-size:12px;font-weight:600}
+.speed{color:#d2a8ff;font-size:12px;font-weight:600}
 small{color:var(--mu)}
 input{width:100%;padding:12px 13px;margin:6px 0;font-size:15px;border-radius:10px;border:1px solid var(--bd);background:var(--panel2);color:var(--tx)}
 input:focus{outline:none;border-color:var(--ac);box-shadow:0 0 0 3px rgba(47,129,247,.2)}
@@ -763,7 +915,11 @@ ol{padding-left:20px}
 <form class=inline method=post><button class=danger name=clear value=1>Удалить всё</button></form>
 </div>
 <h2>Серверы <small style="text-transform:none;letter-spacing:0;font-weight:400">· """ + str(len(servers)) + """ шт.</small></h2>
-<form class=inline method=post style="margin-bottom:10px"><button name=ping value=1>Тест пинга</button></form>
+<form class=inline method=post style="margin-bottom:10px;display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+<button name=ping value=1>Тест пинга</button>
+<button name=speed value=1>Тест скорости</button>
+<label class=hint style="display:inline-flex;align-items:center;gap:6px;font-size:13px"><input type=checkbox name=autospeed value=1 style="width:auto;margin:0\"""" + auto_checked + """> авто-выбор</label>
+</form>
 """ + cards + """
 <h2>Серверы для категорий</h2>
 <p class=hint>Отдельный сервер для Gemini, игр (Roblox, Supercell, Steam…) и YouTube. «Авто» — через основной сервер.</p>
@@ -841,6 +997,10 @@ class H(http.server.BaseHTTPRequestHandler):
             elif data.get("ping"):
                 ping_all_async()
                 msg = "Пинг запущен, страница обновится"
+            elif data.get("speed"):
+                set_auto_speed("autospeed" in data)
+                msg = ("Тест скорости запущен, страница обновится" if speed_all_async()
+                       else "Тест скорости уже выполняется")
             elif data.get("cat"):
                 cat = data.get("cat", [""])[0]
                 if cat not in CATEGORIES:
