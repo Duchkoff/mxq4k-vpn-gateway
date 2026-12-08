@@ -127,15 +127,31 @@ def _test_and_apply(cfg):
         subprocess.run("systemctl enable xray && systemctl restart xray", shell=True, capture_output=True)
 
 # русские сервисы — ВСЕГДА напрямую (геоблоки: яндекс-музыка, банки и т.д.)
-RU_DIRECT = ["geosite:yandex", "geosite:vk", "geosite:ok", "geosite:mailru",
+RU_DIRECT = ["geosite:category-ru", "geosite:yandex", "geosite:vk", "geosite:ok", "geosite:mailru",
              "geosite:avito", "geosite:ozon", "geosite:wildberries", "geosite:kinopoisk",
-             "geosite:sberbank", "domain:tinkoff.ru", "domain:tinkoff.net", "domain:gosuslugi.ru"]
+             "geosite:sberbank", "domain:avito.ru", "domain:avito.st",
+             "domain:tinkoff.ru", "domain:tinkoff.net", "domain:gosuslugi.ru"]
 # gemini/AI — на отдельный сервер (если в пуле есть сервер с GEMINI в имени)
-GEMINI_DOMAINS = ["domain:gemini.google.com", "domain:ai.google.dev", "domain:aistudio.google.com", "domain:generativelanguage.googleapis.com",
+# Важно: приложение Gemini ходит не только на gemini.google.com, но и на аккаунты,
+# Google API, Firebase и статику — иначе часть трафика уходит в общий VPN или напрямую.
+GEMINI_DOMAINS = ["domain:gemini.google.com", "domain:gemini.google", "domain:bard.google.com",
+                  "domain:aistudio.google.com", "domain:ai.google.dev", "domain:makersuite.google.com",
+                  "domain:generativelanguage.googleapis.com",
                   "domain:alkalicore-pa.clients6.google.com", "domain:alkalimakersuite-pa.clients6.google.com",
-                  "domain:proactivebackend-pa.googleapis.com", "domain:bard.google.com", "domain:deepmind.com",
-                  "domain:deepmind.google", "domain:labs.google", "domain:notebooklm.google.com", "domain:googlelabs.com",
-                  "domain:antigravity.google", "domain:antigravity.google.com", "domain:antigravity.googleapis.com"]
+                  "domain:proactivebackend-pa.googleapis.com", "domain:robinfrontend-pa.googleapis.com",
+                  "domain:content-push.googleapis.com", "domain:clients6.google.com",
+                  "domain:labs.google", "domain:notebooklm.google.com", "domain:googlelabs.com",
+                  "domain:deepmind.com", "domain:deepmind.google",
+                  "domain:antigravity.google", "domain:antigravity.google.com", "domain:antigravity.googleapis.com",
+                  # аккаунт/авторизация и API, без которых приложение не работает
+                  "domain:accounts.google.com", "domain:oauth2.googleapis.com", "domain:www.googleapis.com",
+                  "domain:play.googleapis.com", "domain:firebaseinstallations.googleapis.com",
+                  "domain:firebaselogging-pa.googleapis.com", "domain:firebaseremoteconfig.googleapis.com",
+                  "domain:identitytoolkit.googleapis.com", "domain:securetoken.googleapis.com",
+                  # статика и телеметрия интерфейса (лёгкие запросы; крупные загрузки Play — на gvt1/gvt2)
+                  "domain:www.google.com", "domain:www.gstatic.com", "domain:ssl.gstatic.com",
+                  "domain:fonts.gstatic.com", "domain:www.google-analytics.com", "domain:www.googletagmanager.com",
+                  "domain:lh3.googleusercontent.com"]
 # youtube — отдельный выбор сервера
 YOUTUBE_DOMAINS = ["geosite:youtube", "domain:googlevideo.com", "domain:ytimg.com", "domain:ytimg.net",
                    "domain:ytimg.co", "domain:ggpht.com"]
@@ -151,7 +167,7 @@ CATEGORIES = {"gemini": GEMINI_DOMAINS, "games": GAMES_DOMAINS, "youtube": YOUTU
 CATEGORY_TITLES = {"gemini": "Gemini / AI", "games": "Игры", "youtube": "YouTube"}
 ROUTES = "/usr/local/etc/xray/routes.json"  # {"gemini": idx|-1, "games": ..., "youtube": ...}
 ANDROID_CHECK_DOMAINS = ["domain:connectivitycheck.gstatic.com", "domain:connectivitycheck.android.com",
-                         "domain:clients3.google.com", "domain:www.google.com"]
+                         "domain:clients3.google.com"]
 
 def load_routes():
     try:
@@ -270,6 +286,10 @@ def full_config(main_s, mode, gemini_s=None, routes=None):
     else:
         outbounds.append(ob_for(main_s, "main", plan))
 
+    # Проверки связности Android — всегда напрямую, до правил категорий,
+    # иначе при недоступном VPN Android решит, что «нет интернета».
+    rules.append({"type": "field", "domain": ANDROID_CHECK_DOMAINS, "outboundTag": "direct"})
+
     # категории с выбранным сервером -> отдельный outbound; иначе fallback
     pool = load_servers()
     for cat, doms in CATEGORIES.items():
@@ -281,8 +301,6 @@ def full_config(main_s, mode, gemini_s=None, routes=None):
         if tag is None:
             tag = "main"  # games/youtube без выбора -> основной
         rules.append({"type": "field", "domain": doms, "outboundTag": tag})
-
-    rules.append({"type": "field", "domain": ANDROID_CHECK_DOMAINS, "outboundTag": "direct"})
 
     rules.append({"type": "field", "domain": RU_DIRECT, "outboundTag": "direct"})
     if mode == "bypass":
