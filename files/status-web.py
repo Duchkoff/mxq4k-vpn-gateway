@@ -631,19 +631,20 @@ def page(msg="", msgok=True):
 
     # subscription chips
     chips = ""
-    for u in subs:
-        short = u.rstrip("/").split("/")[-1][:12]
+    for n, u in enumerate(subs, 1):
         cnt = sum(1 for s in servers if s.get("sub") == u)
-        chips += ('<div class=card><div class=row><div><b>' +
-                  esc(short) + '</b> <small>· ' + str(cnt) + ' серверов</small><br><small class=suburl>' + esc(u) + '</small></div>' +
-                  '<form class=inline method=post><button class=danger name=delsub value="' + esc(u) + '">Удалить</button></form></div></div>')
+        chips += ('<div class=card><div class=row><div><b>Подписка ' + str(n) + '</b> ' +
+                  '<small>· ' + str(cnt) + ' серверов</small></div>' +
+                  '<form class=inline method=post><button class=danger name=delsub value="' + str(n - 1) + '">Удалить</button></form></div></div>')
     if not subs:
         chips = '<p class=hint>Подписок нет.</p>'
 
     # server cards
     cards = ""
     for i, s in enumerate(servers):
-        if "hy2" in s:
+        if s.get("sub"):
+            addr = "из подписки"
+        elif "hy2" in s:
             addr = s["hy2"]["address"] + ":" + str(s["hy2"]["port"]) + " (hy2)"
         else:
             v = s["outbound"]["settings"]["vnext"][0]
@@ -795,12 +796,17 @@ class H(http.server.BaseHTTPRequestHandler):
             elif data.get("reconnect"):
                 msg = "Подключение запущено" if apply_async("Подключаю VPN...", reconnect) else "Применение уже выполняется"
             elif data.get("delsub"):
-                u = data.get("delsub", [""])[0]
-                old_i, old_mode = get_active()
+                try:
+                    si = int(data.get("delsub", ["-1"])[0])
+                except ValueError:
+                    si = -1
                 subs = load_subs()
-                if u in subs:
-                    subs.remove(u)
-                    save_subs(subs)
+                if not (0 <= si < len(subs)):
+                    raise ValueError("подписка не найдена")
+                u = subs[si]
+                old_i, old_mode = get_active()
+                subs.remove(u)
+                save_subs(subs)
                 servers = load_servers()
                 old_link = servers[old_i].get("link") if 0 <= old_i < len(servers) else None
                 removed = sum(1 for s in servers if s.get("sub") == u)
