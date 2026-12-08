@@ -49,6 +49,6 @@ except Exception as e:
 for u in g["load_subs"]():
     try:
         n = g["fetch_sub_sync"](u)
-        log("OK", u, "новых серверов:", n)
+        log("OK подписка: серверов в списке:", n)
     except Exception as e:
-        log("FAIL", u, e)
+        log("FAIL подписка:", str(e).replace(u, "<subscription>"))

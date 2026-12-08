@@ -1,0 +1,12 @@
+[Unit]
+Description=Xray Service
+After=network.target
+
+[Service]
+ExecStart=/opt/xray/xray run -c /usr/local/etc/xray/config.json
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=102400
+
+[Install]
+WantedBy=multi-user.target

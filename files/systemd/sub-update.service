@@ -1,0 +1,7 @@
+[Unit]
+Description=Subscription auto-update
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/bin/sub-update.py

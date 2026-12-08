@@ -1,0 +1,11 @@
+[Unit]
+Description=Turn off annoying status LED
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo none > /sys/class/leds/working/trigger; echo 0 > /sys/class/leds/working/brightness'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

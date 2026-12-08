@@ -10,6 +10,9 @@ HWID_FILE = "/usr/local/etc/xray/hwid"
 
 JOBS = {}          # job_name -> (status_text, done)
 JOBS_LOCK = threading.Lock()
+APPLY_LOCK = threading.Lock()
+SUB_JOB_LOCK = threading.Lock()
+APPLY_JOB_LOCK = threading.Lock()
 
 def sh(c):
     try:
@@ -111,22 +114,24 @@ def get_hwid():
         return h
 
 def _test_and_apply(cfg):
-    tmp = XRAY_CFG + ".tmp.json"
-    with open(tmp, "w") as f:
-        json.dump(cfg, f, indent=2)
-    r = subprocess.run(["/opt/xray/xray", "run", "-test", "-c", tmp], capture_output=True, timeout=30)
-    if r.returncode != 0:
-        os.remove(tmp)
-        raise ValueError("xray не принял конфиг: " + (r.stderr.decode(errors="ignore") or r.stdout.decode(errors="ignore"))[-200:])
-    os.replace(tmp, XRAY_CFG)
-    subprocess.run("systemctl enable xray && systemctl restart xray", shell=True, capture_output=True)
+    # A subscription refresh and a button click may overlap; serialize restarts.
+    with APPLY_LOCK:
+        tmp = XRAY_CFG + ".tmp.json"
+        with open(tmp, "w") as f:
+            json.dump(cfg, f, indent=2)
+        r = subprocess.run(["/opt/xray/xray", "run", "-test", "-c", tmp], capture_output=True, timeout=30)
+        if r.returncode != 0:
+            os.remove(tmp)
+            raise ValueError("xray не принял конфиг: " + (r.stderr.decode(errors="ignore") or r.stdout.decode(errors="ignore"))[-200:])
+        os.replace(tmp, XRAY_CFG)
+        subprocess.run("systemctl enable xray && systemctl restart xray", shell=True, capture_output=True)
 
 # русские сервисы — ВСЕГДА напрямую (геоблоки: яндекс-музыка, банки и т.д.)
 RU_DIRECT = ["geosite:yandex", "geosite:vk", "geosite:ok", "geosite:mailru",
              "geosite:avito", "geosite:ozon", "geosite:wildberries", "geosite:kinopoisk",
              "geosite:sberbank", "domain:tinkoff.ru", "domain:tinkoff.net", "domain:gosuslugi.ru"]
 # gemini/AI — на отдельный сервер (если в пуле есть сервер с GEMINI в имени)
-GEMINI_DOMAINS = ["domain:gemini.google.com", "domain:aistudio.google.com", "domain:generativelanguage.googleapis.com",
+GEMINI_DOMAINS = ["domain:gemini.google.com", "domain:ai.google.dev", "domain:aistudio.google.com", "domain:generativelanguage.googleapis.com",
                   "domain:alkalicore-pa.clients6.google.com", "domain:alkalimakersuite-pa.clients6.google.com",
                   "domain:proactivebackend-pa.googleapis.com", "domain:bard.google.com", "domain:deepmind.com",
                   "domain:deepmind.google", "domain:labs.google", "domain:notebooklm.google.com", "domain:googlelabs.com",
@@ -145,6 +150,8 @@ GAMES_DOMAINS = ["domain:roblox.com", "domain:rbxcdn.com", "domain:rbxcdnlive.co
 CATEGORIES = {"gemini": GEMINI_DOMAINS, "games": GAMES_DOMAINS, "youtube": YOUTUBE_DOMAINS}
 CATEGORY_TITLES = {"gemini": "Gemini / AI", "games": "Игры", "youtube": "YouTube"}
 ROUTES = "/usr/local/etc/xray/routes.json"  # {"gemini": idx|-1, "games": ..., "youtube": ...}
+ANDROID_CHECK_DOMAINS = ["domain:connectivitycheck.gstatic.com", "domain:connectivitycheck.android.com",
+                         "domain:clients3.google.com", "domain:www.google.com"]
 
 def load_routes():
     try:
@@ -205,7 +212,16 @@ def ob_for(s, tag, plan):
         return {"protocol": "socks",
                 "settings": {"servers": [{"address": "127.0.0.1", "port": port}]},
                 "tag": tag}
-    return dict(s["outbound"], tag=tag)
+    ob = dict(s["outbound"], tag=tag)
+    # Fragment the VPN ClientHello through a freedom outbound to avoid SNI DPI.
+    rs = ob.get("streamSettings")
+    if rs is not None:
+        rs = dict(rs)
+        so = dict(rs.get("sockopt") or {})
+        so["dialerProxy"] = "frag"
+        rs["sockopt"] = so
+        ob["streamSettings"] = rs
+    return ob
 
 def write_singbox(plan):
     if not plan:
@@ -246,6 +262,9 @@ def full_config(main_s, mode, gemini_s=None, routes=None):
     else:
         gemini_tag = "main"
     outbounds.append({"protocol": "freedom", "tag": "direct"})
+    outbounds.append({"protocol": "freedom", "tag": "frag",
+                      "settings": {"fragment": {"packets": "tlshello",
+                                                    "length": "50-100", "interval": "10-20"}}})
     if main_s is None:
         outbounds.append({"protocol": "freedom", "tag": "main"})
     else:
@@ -263,6 +282,8 @@ def full_config(main_s, mode, gemini_s=None, routes=None):
             tag = "main"  # games/youtube без выбора -> основной
         rules.append({"type": "field", "domain": doms, "outboundTag": tag})
 
+    rules.append({"type": "field", "domain": ANDROID_CHECK_DOMAINS, "outboundTag": "direct"})
+
     rules.append({"type": "field", "domain": RU_DIRECT, "outboundTag": "direct"})
     if mode == "bypass":
         rules.append({"type": "field", "domain": blocked_domains(), "outboundTag": "main"})
@@ -276,6 +297,8 @@ def full_config(main_s, mode, gemini_s=None, routes=None):
 
     return {
         "log": {"loglevel": "warning"},
+        # Resolve through local dnsmasq/stubby instead of the ISP resolver.
+        "dns": {"servers": ["127.0.0.1"]},
         "inbounds": [
             {"listen": "0.0.0.0", "port": 10808, "protocol": "socks", "settings": {"udp": True}},
             {"listen": "0.0.0.0", "port": 10809, "protocol": "http"},
@@ -303,7 +326,7 @@ def apply_server(i, mode="bypass"):
 
 def apply_direct():
     """xray продолжает слушать 12345/10808/10809, но гонит трафик напрямую (без VPN)"""
-    cfg, plan = full_config(None, "full", None, load_routes())
+    cfg, plan = full_config(None, "full", None, {c: -1 for c in CATEGORIES})
     write_singbox(plan)
     _test_and_apply(cfg)
     set_active(-1)
@@ -343,24 +366,21 @@ def add_link(link, sub_name=""):
 def fetch_sub_sync(url):
     url = url.strip()
     text = None
-    last_err = ""
-    for ua in ("Happ/1.0", "v2rayNG/1.8.5"):
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": ua, "x-hwid": get_hwid()})
-            with urllib.request.urlopen(req, timeout=60) as r:
-                text = r.read().decode("utf-8", "ignore")
-            break
-        except Exception as e:
-            last_err = str(e)
-    if text is None:
-        raise ValueError("не скачалась: " + last_err)
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Happ/1.0", "x-hwid": get_hwid()})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            text = r.read(4 * 1024 * 1024 + 1).decode("utf-8", "ignore")
+        if len(text) > 4 * 1024 * 1024:
+            raise ValueError("ответ подписки больше 4 МБ")
+    except Exception as e:
+        raise ValueError("не скачалась: " + str(e))
     subs = load_subs()
     if url not in subs:
         subs.append(url)
-        save_subs(subs)
-    servers = load_servers()
-    have = {e["link"] for e in servers}
-    n = 0
+    old_servers = load_servers()
+    old_by_link = {e.get("link"): e for e in old_servers if e.get("link")}
+    fresh = []
+    have = set()
     stripped = text.strip()
     if stripped.startswith("[") or stripped.startswith("{"):
         d = json.loads(stripped)
@@ -385,10 +405,12 @@ def fetch_sub_sync(url):
                            "sni": tls.get("serverName", "")}
                     key = json.dumps(hb, sort_keys=True)
                     if key not in have:
-                        servers.append({"name": remark or hy2["address"],
-                                        "link": key, "hy2": hy2, "sub": url})
+                        item = {"name": remark or hy2["address"],
+                                "link": key, "hy2": hy2, "sub": url}
+                        if key in old_by_link and "ping" in old_by_link[key]:
+                            item["ping"] = old_by_link[key]["ping"]
+                        fresh.append(item)
                         have.add(key)
-                        n += 1
                 continue
             ob = cands[0]
             rs = ob.get("streamSettings", {})
@@ -399,11 +421,13 @@ def fetch_sub_sync(url):
             key = json.dumps(ob2, sort_keys=True)
             if key in have:
                 continue
-            servers.append({"name": remark or ob2["settings"]["vnext"][0]["address"],
-                            "link": key, "outbound": ob2, "sub": url})
+            item = {"name": remark or ob2["settings"]["vnext"][0]["address"],
+                    "link": key, "outbound": ob2, "sub": url}
+            if key in old_by_link and "ping" in old_by_link[key]:
+                item["ping"] = old_by_link[key]["ping"]
+            fresh.append(item)
             have.add(key)
-            n += 1
-        if n == 0 and not any(b.get("protocol") in ("vless", "hysteria") for o in d for b in o.get("outbounds", [])):
+        if not fresh:
             raise ValueError("подписка не дала серверов (лимит устройств? блокировка HWID?)")
     else:
         links = [l for l in decode_subscription(text) if parse_vless(l)]
@@ -414,46 +438,110 @@ def fetch_sub_sync(url):
                 continue
             s = parse_vless(l)
             s["sub"] = url
-            servers.append(s)
+            if l in old_by_link and "ping" in old_by_link[l]:
+                s["ping"] = old_by_link[l]["ping"]
+            fresh.append(s)
             have.add(l)
-            n += 1
+    if not fresh:
+        raise ValueError("подписка не дала серверов")
+
+    # Replace only this subscription after a non-empty response has been parsed.
+    first = next((i for i, s in enumerate(old_servers) if s.get("sub") == url), len(old_servers))
+    servers = [s for s in old_servers if s.get("sub") != url]
+    first = min(first, len(servers))
+    for item in reversed(fresh):
+        if item.get("link") not in {s.get("link") for s in servers}:
+            servers.insert(first, item)
+
+    old_active, active_mode = get_active()
+    active_link = old_servers[old_active].get("link") if 0 <= old_active < len(old_servers) else None
+    route_links = {}
+    for cat, idx in load_routes().items():
+        route_links[cat] = old_servers[idx].get("link") if 0 <= idx < len(old_servers) else None
+
     save_servers(servers)
-    return n
+    save_subs(subs)
+    routes = load_routes()
+    for cat, link in route_links.items():
+        routes[cat] = next((i for i, s in enumerate(servers) if link and s.get("link") == link), -1)
+    save_routes(routes)
+
+    new_active = next((i for i, s in enumerate(servers) if active_link and s.get("link") == active_link), -1)
+    if new_active < 0 and 0 <= old_active < len(old_servers) and old_servers[old_active].get("sub") == url:
+        new_active = next((i for i, s in enumerate(servers) if s.get("sub") == url), -1)
+        if new_active >= 0:
+            apply_server(new_active, active_mode)
+    if new_active >= 0:
+        set_active(new_active, active_mode)
+    return len(fresh)
 
 def refresh_all_async():
     """Обновить все подписки разом (кнопка в панели)"""
+    if not SUB_JOB_LOCK.acquire(False):
+        return False
     def job():
-        with JOBS_LOCK:
-            JOBS["sub"] = ("Обновляю все подписки...", False)
-        total, errs = 0, []
-        for u in load_subs():
-            try:
-                total += fetch_sub_sync(u)
-            except Exception as e:
-                errs.append(str(e)[:80])
-        msg = "OK: новых серверов: " + str(total)
-        if errs:
-            msg += "; ошибки: " + "; ".join(errs)
-        with JOBS_LOCK:
-            JOBS["sub"] = (msg, True)
+        try:
+            with JOBS_LOCK:
+                JOBS["sub"] = ("Обновляю все подписки...", False)
+            total, errs = 0, []
+            for u in load_subs():
+                try:
+                    total += fetch_sub_sync(u)
+                except Exception as e:
+                    errs.append(str(e)[:80])
+            msg = "OK: актуальных серверов: " + str(total)
+            if errs:
+                msg += "; ошибки: " + "; ".join(errs)
+            with JOBS_LOCK:
+                JOBS["sub"] = (msg, True)
+        finally:
+            SUB_JOB_LOCK.release()
     threading.Thread(target=job, daemon=True).start()
+    return True
 
 def fetch_sub_async(url):
+    if not SUB_JOB_LOCK.acquire(False):
+        return False
     def job():
-        with JOBS_LOCK:
-            JOBS["sub"] = ("Загружаю подписку...", False)
         try:
+            with JOBS_LOCK:
+                JOBS["sub"] = ("Загружаю подписку...", False)
             n = fetch_sub_sync(url)
             with JOBS_LOCK:
-                JOBS["sub"] = ("OK: загружено серверов: " + str(n), True)
+                JOBS["sub"] = ("OK: серверов в подписке: " + str(n), True)
         except Exception as e:
             with JOBS_LOCK:
                 JOBS["sub"] = ("Ошибка загрузки подписки: " + str(e), True)
+        finally:
+            SUB_JOB_LOCK.release()
     threading.Thread(target=job, daemon=True).start()
+    return True
 
 def job_status():
     with JOBS_LOCK:
-        return JOBS.get("sub")
+        return JOBS.get("sub") or JOBS.get("apply")
+
+def apply_async(label, action):
+    if not APPLY_JOB_LOCK.acquire(False):
+        return False
+    with JOBS_LOCK:
+        JOBS["apply"] = (label, False)
+    def job():
+        try:
+            result = action()
+            msg = "Готово: " + str(result)
+        except Exception as e:
+            msg = "Ошибка применения: " + str(e)
+        finally:
+            with JOBS_LOCK:
+                JOBS["apply"] = (msg, True)
+            APPLY_JOB_LOCK.release()
+    try:
+        threading.Thread(target=job, daemon=True).start()
+    except Exception:
+        APPLY_JOB_LOCK.release()
+        raise
+    return True
 
 # ---------- ping ----------
 
@@ -495,6 +583,10 @@ def page(msg="", msgok=True):
     eth = sh("ip -4 addr show eth0 2>/dev/null | grep inet | awk '{print $2}'")
     xray = sh("systemctl is-active xray")
     up = sh("uptime -p")
+    load1 = sh("cut -d' ' -f1 /proc/loadavg")
+    mem = sh("free -m | awk '/Mem:/{print $3\"/\"$2}'")
+    disk = sh("df -h / | awk 'NR==2{print $3\"/\"$2\" \"$5}'")
+    temp = sh("awk '{printf \"%.0f\", $1/1000}' /sys/class/thermal/thermal_zone0/temp")
     servers = load_servers()
     subs = load_subs()
     act, cur_mode = get_active()
@@ -506,11 +598,11 @@ def page(msg="", msgok=True):
     if 0 <= act < len(servers):
         cur = esc(servers[act]["name"])
     if connected:
-        xstate, xcolor = "подключён", "#4d7"
+        xstate, xdot = "подключён", "dot-ok"
     elif xray == "active":
-        xstate, xcolor = "прямой доступ (VPN выкл)", "#fc3"
+        xstate, xdot = "прямой доступ", "dot-wn"
     else:
-        xstate, xcolor = esc(xray), "#f66"
+        xstate, xdot = esc(xray), "dot-bd"
 
     # toggle button
     if connected:
@@ -523,9 +615,9 @@ def page(msg="", msgok=True):
     for u in subs:
         short = u.rstrip("/").split("/")[-1][:12]
         cnt = sum(1 for s in servers if s.get("sub") == u)
-        chips += ('<div class=card style="background:#181c22;border-color:#2a3442"><div class=row><div><b>' +
-                  esc(short) + '</b> <small>' + str(cnt) + ' серверов</small><br><small>' + esc(u) + '</small></div>' +
-                  '<form class=inline method=post><button name=delsub value="' + esc(u) + '">Удалить</button></form></div></div>')
+        chips += ('<div class=card><div class=row><div><b>' +
+                  esc(short) + '</b> <small>· ' + str(cnt) + ' серверов</small><br><small class=suburl>' + esc(u) + '</small></div>' +
+                  '<form class=inline method=post><button class=danger name=delsub value="' + esc(u) + '">Удалить</button></form></div></div>')
     if not subs:
         chips = '<p class=hint>Подписок нет.</p>'
 
@@ -537,14 +629,19 @@ def page(msg="", msgok=True):
         else:
             v = s["outbound"]["settings"]["vnext"][0]
             addr = v["address"] + ":" + str(v["port"])
-        style = "background:#173327;border-color:#4d7" if (i == act and connected) else "background:#1d1d1d;border-color:#333"
+        on = (i == act and connected)
+        cls = "card srv" + (" on" if on else "")
         ping = s.get("ping")
-        badge = ('<span class=badge>ПОДКЛЮЧЕНО</span>' if (i == act and connected)
-                 else '<button name=use value="' + str(i) + ':bypass">Обход</button> <button name=use value="' + str(i) + ':full">Весь трафик</button>')
-        right = badge + ('<br><small class=ping>' + esc(ping) + ' мс</small>' if ping else "")
-        cards += ('<div class=card style="' + style + '"><div class=row><div><b>' + esc(s["name"]) +
-                  '</b><br><small>' + esc(addr) + '</small></div>' +
-                  '<form class=inline method=post>' + right + '</form></div></div>')
+        if on:
+            right = '<span class=badge>ПОДКЛЮЧЕНО</span>'
+        else:
+            right = ('<button name=use value="' + str(i) + ':bypass">Обход</button>'
+                     '<button class=primary name=use value="' + str(i) + ':full">Весь трафик</button>')
+        if ping:
+            right += '<span class=ping>' + esc(ping) + ' мс</span>'
+        cards += ('<div class="' + cls + '"><div class=row><div><div class=srvname>' + esc(s["name"]) +
+                  '</div><div class=srvaddr>' + esc(addr) + '</div></div>' +
+                  '<form class="inline actions" method=post>' + right + '</form></div></div>')
     if not servers:
         cards = '<p class=hint>Серверов нет — добавь ссылку или подписку ниже.</p>'
 
@@ -555,9 +652,7 @@ def page(msg="", msgok=True):
     routes = load_routes()
     cats_html = ""
     for cat in CATEGORIES:
-        sel = ('<select name="srv" style="width:100%;padding:10px;margin:6px 0;background:#1b1b1b;color:#eee;'
-               'border:1px solid #444;border-radius:8px;font-size:14px">'
-               '<option value="-1">Авто (основной сервер)</option>')
+        sel = '<select name="srv"><option value="-1">Авто (основной сервер)</option>'
         for i, s in enumerate(servers):
             cur_sel = " selected" if routes.get(cat, -1) == i else ""
             nm = esc(s["name"])
@@ -565,71 +660,107 @@ def page(msg="", msgok=True):
                 nm += " · " + esc(str(s["ping"])) + " мс"
             sel += '<option value="' + str(i) + '"' + cur_sel + '>' + nm + '</option>'
         sel += '</select>'
-        cats_html += ('<div class=card style="background:#181c22;border-color:#2a3442"><b>' +
-                      CATEGORY_TITLES[cat] + '</b>' +
-                      '<form class=inline method=post style="margin-top:6px"><input type=hidden name=cat value="' +
+        cats_html += ('<div class=card><div class=catname>' +
+                      CATEGORY_TITLES[cat] + '</div>' +
+                      '<form method=post style="margin-top:6px"><input type=hidden name=cat value="' +
                       cat + '">' + sel +
-                      '<button type=submit>Сохранить</button></form></div>')
+                      '<button class=primary type=submit>Сохранить</button></form></div>')
 
-    return """<!doctype html><meta charset=utf-8>
+    return """<!doctype html><html lang=ru><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">""" + auto + """
-<title>MXQ gateway</title>
+<title>MXQ 4K · шлюз</title>
 <style>
-body{font-family:system-ui,sans-serif;max-width:640px;margin:0 auto;background:#111;color:#eee;padding:16px}
-h1{font-size:22px}h2{font-size:17px;margin:22px 0 8px}
-table{border-collapse:collapse}td{padding:3px 18px 3px 0;color:#bbb}td b{color:#eee;font-weight:600}
-.ok{background:#173327;border-radius:8px;padding:10px 14px}
-.err{background:#3a1717;border-radius:8px;padding:10px 14px}
-.job{background:#1a2333;border-radius:8px;padding:10px 14px}
-.hint{color:#888}
-.card{border:1px solid #333;border-radius:10px;padding:12px 14px;margin:8px 0}
-.row{display:flex;justify-content:space-between;align-items:center;gap:10px}
-small{color:#999}.ping{color:#7fd}
-.badge{background:#1d5c38;color:#7fe0a8;border-radius:20px;padding:4px 12px;font-size:12px;white-space:nowrap}
-input{width:100%;padding:12px;margin:6px 0;box-sizing:border-box;font-size:15px;border-radius:8px;border:1px solid #444;background:#1b1b1b;color:#eee}
-button{padding:9px 18px;background:#2b6cb0;color:#fff;border:0;border-radius:8px;font-size:14px;cursor:pointer;white-space:nowrap}
-button.big{width:100%;padding:13px;font-size:16px}
-button.danger{background:#b03a2e}
-button.okbtn{background:#1d8a4e}
+:root{--bg:#0b0f14;--panel:#141b24;--panel2:#18212c;--bd:#26303c;--tx:#e6edf3;--mu:#8b98a9;--ac:#2f81f7;--ok:#3fb950;--wn:#d29922;--bd2:#f85149}
+*{box-sizing:border-box}
+body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,system-ui,sans-serif;max-width:720px;margin:0 auto;padding:18px 16px 48px;background:var(--bg);color:var(--tx);line-height:1.5;-webkit-text-size-adjust:100%}
+h1{font-size:20px;margin:0;letter-spacing:.2px}
+h1 span{color:var(--mu);font-weight:400;font-size:12px;display:block;margin-top:2px}
+h2{font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--mu);margin:28px 0 10px;font-weight:700}
+.top{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;margin-bottom:16px}
+.pill{display:inline-flex;align-items:center;gap:8px;padding:7px 13px;border-radius:999px;font-size:13px;font-weight:600;background:var(--panel);border:1px solid var(--bd);white-space:nowrap}
+.pill i{width:8px;height:8px;border-radius:50%;display:block}
+.dot-ok{background:var(--ok);box-shadow:0 0 0 4px rgba(63,185,80,.16)}
+.dot-wn{background:var(--wn);box-shadow:0 0 0 4px rgba(210,153,34,.16)}
+.dot-bd{background:var(--bd2);box-shadow:0 0 0 4px rgba(248,81,73,.16)}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.stat{background:var(--panel);border:1px solid var(--bd);border-radius:12px;padding:9px 11px;min-width:0}
+.stat .k{font-size:10px;letter-spacing:.07em;text-transform:uppercase;color:var(--mu);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.stat .v{font-size:14px;font-weight:600;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.msg{border-radius:10px;padding:10px 13px;margin:12px 0;font-size:14px}
+.ok{background:rgba(63,185,80,.12);border:1px solid rgba(63,185,80,.35)}
+.err{background:rgba(248,81,73,.12);border:1px solid rgba(248,81,73,.4)}
+.job{background:rgba(47,129,247,.12);border:1px solid rgba(47,129,247,.35);border-radius:10px;padding:10px 13px;margin:12px 0;font-size:14px}
+.hint{color:var(--mu);font-size:13px}
+.card{background:var(--panel);border:1px solid var(--bd);border-radius:12px;padding:12px 14px;margin:8px 0}
+.card.srv.on{border-color:rgba(63,185,80,.55);background:linear-gradient(180deg,rgba(63,185,80,.10),var(--panel))}
+.row{display:flex;justify-content:space-between;align-items:center;gap:12px}
+.srvname{font-weight:600;font-size:15px}
+.srvaddr{color:var(--mu);font-size:12px;word-break:break-all}
+.suburl{word-break:break-all}
+.catname{font-weight:600}
+.actions{display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end;align-items:center}
+.badge{background:rgba(63,185,80,.16);color:#7ee2a0;border:1px solid rgba(63,185,80,.4);border-radius:999px;padding:4px 11px;font-size:11px;font-weight:700;letter-spacing:.05em;white-space:nowrap}
+.ping{color:#7fd4c1;font-size:12px;font-weight:600}
+small{color:var(--mu)}
+input{width:100%;padding:12px 13px;margin:6px 0;font-size:15px;border-radius:10px;border:1px solid var(--bd);background:var(--panel2);color:var(--tx)}
+input:focus{outline:none;border-color:var(--ac);box-shadow:0 0 0 3px rgba(47,129,247,.2)}
+select{width:100%;padding:10px 11px;margin:6px 0;font-size:14px;border-radius:10px;border:1px solid var(--bd);background:var(--panel2);color:var(--tx)}
+button{padding:9px 16px;background:#2a3441;color:var(--tx);border:1px solid var(--bd);border-radius:9px;font-size:14px;font-weight:600;cursor:pointer;white-space:nowrap;transition:filter .15s,transform .05s}
+button:hover{filter:brightness(1.15)}
+button:active{transform:translateY(1px)}
+button.primary{background:var(--ac);border-color:transparent;color:#fff}
+button.okbtn{background:#238636;border-color:transparent;color:#fff}
+button.danger{background:#8e2420;border-color:transparent;color:#fff}
+button.big{width:100%;padding:13px;font-size:15px}
 form.inline{margin:0}
-details{background:#181818;border-radius:8px;padding:10px 14px;margin:10px 0}
-code{background:#222;padding:1px 5px;border-radius:4px}
-</style>
-<h1>MXQ 4K шлюз</h1>""" + (('<p class="' + ("ok" if msgok else "err") + '">' + esc(msg) + '</p>') if msg else "") + jobhtml + """
-<table>
-<tr><td>IP (кабель)</td><td><b>""" + esc(eth) + """</b></td></tr>
-<tr><td>Xray</td><td><b style="color:""" + xcolor + '">' + xstate + """</b></td></tr>
-<tr><td>Текущий сервер</td><td>""" + cur + ((" (" + ("обход" if cur_mode == "bypass" else "весь трафик") + ")") if connected else "") + """</td></tr>
-<tr><td>Серверов в пуле</td><td>""" + str(len(servers)) + """</td></tr>
-<tr><td>Uptime</td><td>""" + esc(up) + """</td></tr>
-</table>
-<p class=hint>Прокси SOCKS5: <b>""" + esc(ip) + """:10808</b> · HTTP: <b>""" + esc(ip) + """:10809</b></p>
-""" + toggle + """
+details{background:var(--panel);border:1px solid var(--bd);border-radius:12px;padding:12px 14px;margin:12px 0}
+summary{cursor:pointer;font-weight:600}
+code{background:var(--panel2);padding:1px 6px;border-radius:5px;font-size:13px}
+ol{padding-left:20px}
+@media(max-width:430px){.stats{grid-template-columns:repeat(2,1fr)}.top{flex-direction:column;gap:10px}}
+</style></head><body>
+<div class=top>
+  <h1>MXQ 4K шлюз<span>Rockchip RK3229 · VPN gateway</span></h1>
+  <div class=pill><i class="' + xdot + '"></i>""" + xstate + """</div>
+</div>
+""" + (('<div class="msg ' + ("ok" if msgok else "err") + '">' + esc(msg) + '</div>') if msg else "") + jobhtml + """
+<div class=stats>
+  <div class=stat><div class=k>IP (кабель)</div><div class=v>""" + esc(eth) + """</div></div>
+  <div class=stat><div class=k>Нагрузка</div><div class=v>""" + esc(load1) + """</div></div>
+  <div class=stat><div class=k>ОЗУ</div><div class=v>""" + esc(mem) + """ МБ</div></div>
+  <div class=stat><div class=k>Диск (SD)</div><div class=v>""" + esc(disk) + """</div></div>
+  <div class=stat><div class=k>Температура</div><div class=v>""" + esc(temp) + """ °C</div></div>
+  <div class=stat><div class=k>Uptime</div><div class=v>""" + esc(up) + """</div></div>
+</div>
+<div style="margin:14px 0 6px">""" + toggle + """</div>
+<p class=hint style="margin:10px 0 0">SOCKS5 <b>""" + esc(ip) + """:10808</b> · HTTP <b>""" + esc(ip) + """:10809</b> · сервер: <b>""" + (cur or "—") + """</b>""" + ((" · " + ("обход" if cur_mode == "bypass" else "весь трафик")) if connected else "") + """</p>
 <h2>Подписки</h2>
 """ + chips + """
-<form method=post><input name=link placeholder="vless://... или https://...подписка" autocomplete=off>
-<button class=big type=submit>Добавить</button></form>
-<form class=inline method=post style="margin-top:8px"><button class="big" name=refresh value=1>Обновить подписки</button></form>
-<form class=inline method=post style="margin-top:8px"><button class="danger big" name=clear value=1>Удалить все серверы и подписки</button></form>
-<h2>Серверы</h2>
-<form class=inline method=post style="margin-bottom:10px"><button name=ping value=1>Тест пинга (все)</button></form>
+<form method=post><input name=link placeholder="vless://... или https://... (подписка)" autocomplete=off>
+<button class="primary big" type=submit>Добавить</button></form>
+<div class=actions style="margin-top:8px;justify-content:flex-start">
+<form class=inline method=post><button name=refresh value=1>Обновить подписки</button></form>
+<form class=inline method=post><button class=danger name=clear value=1>Удалить всё</button></form>
+</div>
+<h2>Серверы <small style="text-transform:none;letter-spacing:0;font-weight:400">· """ + str(len(servers)) + """ шт.</small></h2>
+<form class=inline method=post style="margin-bottom:10px"><button name=ping value=1>Тест пинга</button></form>
 """ + cards + """
 <h2>Серверы для категорий</h2>
-<p class=hint>Отдельный сервер для Gemini, игр (Roblox, Supercell, Steam...) и YouTube. «Авто» = идут через основной сервер.</p>
+<p class=hint>Отдельный сервер для Gemini, игр (Roblox, Supercell, Steam…) и YouTube. «Авто» — через основной сервер.</p>
 """ + cats_html + """
-<details><summary>Настройка шлюза для устройства</summary>
-<p>Чтобы <b>весь</b> трафик устройства шёл через VPN (как в Happ, но для всей системы):</p>
+<details><summary>Как настроить шлюз на устройстве</summary>
+<p>Чтобы <b>весь</b> трафик устройства шёл через VPN:</p>
 <ol>
-<li>На устройстве задай статический IP: адрес <code>192.168.3.x</code> (любой свободный, не .59), маска <code>255.255.255.0</code>.</li>
+<li>Задай устройству статический IP <code>192.168.3.x</code> (свободный, не .59), маска <code>255.255.255.0</code>.</li>
 <li>Шлюз (gateway): <code>""" + esc(ip) + """</code> — это IP приставки.</li>
-<li>DNS: любой, например <code>1.1.1.1</code> (DNS всё равно перехватывается туннелем).</li>
+<li>DNS: любой, например <code>1.1.1.1</code> (перехватывается туннелем).</li>
 </ol>
-<p>Проверка: открой на устройстве <code>2ip.ru</code> — страна должна смениться на страну VPN-сервера.</p>
-<p>На Android: Настройки → Wi-Fi → сеть zahar → Дополнительно → IP-настройки «Статический».<br>
+<p>Проверка: открой <code>2ip.ru</code> — страна должна смениться на страну VPN-сервера.</p>
+<p>На Android: Wi-Fi → сеть → Дополнительно → IP «Статический».<br>
 На Windows: Параметры адаптера → IPv4 → вручную.</p>
-<p>Чтобы вернуть обычный интернет — верни DHCP (автоматический IP) на устройстве.</p>
+<p>Вернуть обычный интернет — снова включи DHCP на устройстве.</p>
 </details>
-"""
+</body></html>"""
 
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -641,26 +772,42 @@ class H(http.server.BaseHTTPRequestHandler):
         msg, ok = "", True
         try:
             if data.get("disconnect"):
-                disconnect()
-                msg = "VPN отключён"
+                msg = "Отключение запущено" if apply_async("Отключаю VPN...", disconnect) else "Применение уже выполняется"
             elif data.get("reconnect"):
-                msg = "Подключено: " + reconnect()
+                msg = "Подключение запущено" if apply_async("Подключаю VPN...", reconnect) else "Применение уже выполняется"
             elif data.get("delsub"):
                 u = data.get("delsub", [""])[0]
+                old_i, old_mode = get_active()
                 subs = load_subs()
                 if u in subs:
                     subs.remove(u)
                     save_subs(subs)
                 servers = load_servers()
+                old_link = servers[old_i].get("link") if 0 <= old_i < len(servers) else None
                 removed = sum(1 for s in servers if s.get("sub") == u)
+                old_routes = load_routes()
+                route_links = {
+                    cat: servers[idx].get("link") if 0 <= idx < len(servers) else None
+                    for cat, idx in old_routes.items()
+                }
                 servers = [s for s in servers if s.get("sub") != u]
                 save_servers(servers)
-                act, cur_mode = get_active()
-                set_active(-1 if act >= len(servers) else act)
-                msg = "Подписка удалена, серверов убрано: " + str(removed)
+                save_routes({
+                    cat: next((i for i, s in enumerate(servers) if s.get("link") == link), -1)
+                    for cat, link in route_links.items()
+                })
+                replacement = next((i for i, s in enumerate(servers) if s.get("link") == old_link), -1)
+                if replacement >= 0:
+                    action = lambda: apply_server(replacement, old_mode)
+                elif servers:
+                    action = lambda: apply_server(0, "bypass")
+                else:
+                    action = apply_direct
+                started = apply_async("Переключаю сервер после удаления подписки...", action)
+                msg = "Подписка удалена, серверов убрано: " + str(removed) + ("; применяю конфиг" if started else "; применение уже выполняется")
             elif data.get("refresh"):
-                refresh_all_async()
-                msg = "Подписки обновляются в фоне, страница обновится"
+                msg = ("Подписки обновляются в фоне, страница обновится" if refresh_all_async()
+                       else "Обновление уже выполняется")
             elif data.get("clear"):
                 save_servers([])
                 save_subs([])
@@ -678,20 +825,24 @@ class H(http.server.BaseHTTPRequestHandler):
                 save_routes(routes)
                 act, _ = get_active()
                 if act >= 0:
-                    reconnect()
-                    msg = CATEGORY_TITLES[cat] + ": сервер сохранён и применён"
+                    started = apply_async("Применяю сервер категории...", reconnect)
+                    msg = CATEGORY_TITLES[cat] + (": сервер сохранён, применяю" if started else ": сохранено, другое применение уже выполняется")
                 else:
                     msg = CATEGORY_TITLES[cat] + ": сервер сохранён (применится при включении VPN)"
             elif data.get("use"):
                 v = data["use"][0]
                 si, _, m = v.partition(":")
-                name = apply_server(int(si), m or "bypass")
-                msg = "Подключено: " + name + (" (обход)" if (m or "bypass") == "bypass" else " (весь трафик)")
+                si, mode = int(si), (m or "bypass")
+                servers = load_servers()
+                name = servers[si]["name"] if 0 <= si < len(servers) else "сервер"
+                label = "Переключаю на " + name + "..."
+                msg = (label if apply_async(label, lambda: apply_server(si, mode))
+                       else "Подождите: конфигурация уже применяется")
             elif data.get("link"):
                 link = data.get("link", [""])[0].strip()
                 if link.startswith("http"):
-                    fetch_sub_async(link)
-                    msg = "Подписка загружается в фоне..."
+                    msg = ("Подписка загружается в фоне..." if fetch_sub_async(link)
+                           else "Дождитесь завершения текущего обновления")
                 else:
                     i = add_link(link)
                     msg = "Добавлено и подключено: " + apply_server(i)
