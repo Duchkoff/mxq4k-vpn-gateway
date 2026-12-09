@@ -290,11 +290,7 @@ def full_config(main_s, mode, gemini_s=None, routes=None):
     outbounds = []
     rules = []
     plan = {}
-    if gemini_s is not None:
-        gemini_tag = "gemini"
-        outbounds.append(ob_for(gemini_s, "gemini", plan))
-    else:
-        gemini_tag = "main"
+    gemini_tag = "main"
     outbounds.append({"protocol": "freedom", "tag": "direct"})
     outbounds.append({"protocol": "freedom", "tag": "frag",
                       "settings": {"fragment": {"packets": "tlshello",
@@ -308,16 +304,12 @@ def full_config(main_s, mode, gemini_s=None, routes=None):
     # иначе при недоступном VPN Android решит, что «нет интернета».
     rules.append({"type": "field", "domain": ANDROID_CHECK_DOMAINS, "outboundTag": "direct"})
 
-    # категории с выбранным сервером -> отдельный outbound; иначе fallback
-    pool = load_servers()
+    # один VPN-сервер на всё. YouTube/Discord идут напрямую через zapret (обход DPI),
+    # остальные заблокированные — через единственный VPN-сервер.
     for cat, doms in CATEGORIES.items():
-        tag = gemini_tag if cat == "gemini" else None  # дефолт gemini: авто-сервер GEMINI, иначе main
-        idx = routes.get(cat, -1)
-        if idx >= 0 and idx < len(pool):
-            tag = "cat:" + cat
-            outbounds.append(ob_for(pool[idx], tag, plan))
-        if tag is None:
-            tag = "main"  # games/youtube без выбора -> основной
+        # YouTube идёт напрямую через zapret (обход DPI без VPN).
+        # Telegram/Discord стабильнее через единственный VPN-сервер.
+        tag = "direct" if cat == "youtube" else "main"
         rules.append({"type": "field", "domain": doms, "outboundTag": tag})
 
     rules.append({"type": "field", "domain": RU_DIRECT, "outboundTag": "direct"})
@@ -717,16 +709,6 @@ def speed_all_async():
                         save_servers(servers)
             ok = [i for i, s in enumerate(servers) if isinstance(s.get("speed"), (int, float))]
             msg = "OK: скорость измерена у %d/%d (доступно %d)" % (len(ok), len(servers), total)
-            if ok and auto_speed_on():
-                best = max(ok, key=lambda i: servers[i]["speed"])
-                act, mode = get_active()
-                if act >= 0 and best != act:
-                    with JOBS_LOCK:
-                        JOBS["speed"] = ("Переключаю на %s (%.1f Мбит/с)..." %
-                                         (servers[best]["name"], servers[best]["speed"]), False)
-                    started = apply_async("Переключаю на самый быстрый сервер...",
-                                          lambda: apply_server(best, mode))
-                    msg += ("; выбран " + servers[best]["name"]) if started else "; применение занято"
             with JOBS_LOCK:
                 JOBS["speed"] = (msg, True)
         except Exception as e:
@@ -816,26 +798,7 @@ def page(msg="", msgok=True):
     js = job_status()
     jobhtml = ('<p class="job">' + esc(js[0]) + '</p>') if js else ""
 
-    # category route selectors
-    routes = load_routes()
-    auto_checked = " checked" if auto_speed_on() else ""
     cats_html = ""
-    for cat in CATEGORIES:
-        sel = '<select name="srv"><option value="-1">Авто (основной сервер)</option>'
-        for i, s in enumerate(servers):
-            cur_sel = " selected" if routes.get(cat, -1) == i else ""
-            nm = esc(s["name"])
-            if s.get("ping"):
-                nm += " · " + esc(str(s["ping"])) + " мс"
-            if isinstance(s.get("speed"), (int, float)):
-                nm += " · " + ("%.1f" % s["speed"]) + " Мбит/с"
-            sel += '<option value="' + str(i) + '"' + cur_sel + '>' + nm + '</option>'
-        sel += '</select>'
-        cats_html += ('<div class=card><div class=catname>' +
-                      CATEGORY_TITLES[cat] + '</div>' +
-                      '<form method=post style="margin-top:6px"><input type=hidden name=cat value="' +
-                      cat + '">' + sel +
-                      '<button class=primary type=submit>Сохранить</button></form></div>')
 
     return """<!doctype html><html lang=ru><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">""" + auto + """
@@ -918,12 +881,8 @@ ol{padding-left:20px}
 <form class=inline method=post style="margin-bottom:10px;display:flex;flex-wrap:wrap;gap:8px;align-items:center">
 <button name=ping value=1>Тест пинга</button>
 <button name=speed value=1>Тест скорости</button>
-<label class=hint style="display:inline-flex;align-items:center;gap:6px;font-size:13px"><input type=checkbox name=autospeed value=1 style="width:auto;margin:0\"""" + auto_checked + """> авто-выбор</label>
 </form>
 """ + cards + """
-<h2>Серверы для категорий</h2>
-<p class=hint>Отдельный сервер для Gemini, игр (Roblox, Supercell, Steam…) и YouTube. «Авто» — через основной сервер.</p>
-""" + cats_html + """
 <details><summary>Как настроить шлюз на устройстве</summary>
 <p>Чтобы <b>весь</b> трафик устройства шёл через VPN:</p>
 <ol>
@@ -998,7 +957,6 @@ class H(http.server.BaseHTTPRequestHandler):
                 ping_all_async()
                 msg = "Пинг запущен, страница обновится"
             elif data.get("speed"):
-                set_auto_speed("autospeed" in data)
                 msg = ("Тест скорости запущен, страница обновится" if speed_all_async()
                        else "Тест скорости уже выполняется")
             elif data.get("cat"):
