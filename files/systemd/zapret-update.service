@@ -1,0 +1,8 @@
+[Unit]
+Description=Update zapret from GitHub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/zapret/update-zapret.sh

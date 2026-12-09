@@ -1,12 +1,12 @@
 [Unit]
-Description=zapret DPI bypass (youtube/discord)
+Description=zapret DPI bypass (YouTube)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
 ExecStart=/opt/zapret/run-zapret.sh
-ExecStopPost=/bin/sh -c "iptables -t mangle -D OUTPUT -p tcp --dport 443 -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null || true"
+ExecStopPost=/bin/sh -c "iptables -t mangle -D OUTPUT -m mark --mark 1 -p tcp --dport 443 -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null; iptables -t mangle -D OUTPUT -p tcp --dport 443 -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null; true"
 Restart=always
 RestartSec=3
 

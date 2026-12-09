@@ -9,6 +9,12 @@ ACTIVE = "/usr/local/etc/xray/active"
 HWID_FILE = "/usr/local/etc/xray/hwid"
 AUTO_SPEED = "/usr/local/etc/xray/auto-speed"
 SPEED_URL = "https://speed.cloudflare.com/__down?bytes=3000000"
+# zapret: обход DPI для YouTube. nfqws видит только трафик outbound "yt" (SO_MARK).
+ZAPRET_DIR = "/opt/zapret"
+ZAPRET_STRATEGY = ZAPRET_DIR + "/strategy"
+ZAPRET_MARK = 1
+ZAPRET_STRATEGIES = [("general", "general · fakedsplit ttl=6"),
+                     ("soft", "soft · fakedsplit ttl=7 (запасная)")]
 
 JOBS = {}          # job_name -> (status_text, done)
 JOBS_LOCK = threading.Lock()
@@ -134,6 +140,16 @@ RU_DIRECT = ["geosite:category-ru", "geosite:category-bank-ru", "geosite:tbank-r
              "geosite:yandex", "geosite:vk", "geosite:ok", "geosite:mailru",
              "geosite:avito", "geosite:ozon", "geosite:wildberries", "geosite:kinopoisk",
              "geosite:sberbank", "domain:avito.ru", "domain:avito.st", "domain:itsaol.com",
+             # маркетплейсы и их CDN — картинки/API всегда напрямую, иначе в приложениях
+             # (Ozon, Avito, WB, Мегамаркет) с включённым VPN не грузятся картинки
+             "domain:ozone.ru", "domain:ozonusercontent.com", "domain:ozon.by", "domain:ozon.kz",
+             "domain:ozon-st.cdn.ngenix.net", "domain:ngenix.net",
+             "domain:wbstatic.net", "domain:wbstatic.ru", "domain:wbbasket.ru", "domain:wbcdn.ru",
+             "domain:wb.ru", "domain:wildberries.ru",
+             "domain:megamarket.ru", "domain:mgnl.ru", "domain:megamarket.tech",
+             "domain:market.yandex.ru", "domain:avatars.mds.yandex.net",
+             "domain:dns-shop.ru", "domain:citilink.ru", "domain:mvideo.ru", "domain:eldorado.ru",
+             "domain:lamoda.ru", "domain:goldapple.ru", "domain:detmir.ru", "domain:sportmaster.ru",
              "domain:tbank.ru", "domain:tinkoff.ru", "domain:tinkoff.net", "domain:tinkoff-osago.com",
              "domain:alfabank.ru", "domain:alfabank.st", "domain:alfa.me", "domain:alfadirect.ru",
              "domain:gosuslugi.ru"]
@@ -199,6 +215,27 @@ def set_auto_speed(on):
     with open(tmp, "w") as f:
         f.write("1" if on else "0")
     os.replace(tmp, AUTO_SPEED)
+
+def zapret_strategy():
+    try:
+        v = open(ZAPRET_STRATEGY).read().strip()
+        return v if v in dict(ZAPRET_STRATEGIES) else "general"
+    except Exception:
+        return "general"
+
+def set_zapret_strategy(name):
+    if name not in dict(ZAPRET_STRATEGIES):
+        raise ValueError("неизвестная стратегия zapret")
+    open(ZAPRET_STRATEGY, "w").write(name + "\n")
+    subprocess.run("systemctl restart zapret", shell=True, capture_output=True)
+    return name
+
+def zapret_update():
+    r = subprocess.run([ZAPRET_DIR + "/update-zapret.sh"], capture_output=True, text=True, timeout=180)
+    out = (r.stdout or r.stderr or "").strip().splitlines()
+    if r.returncode != 0:
+        raise ValueError("обновление не удалось: " + (out[-1] if out else "?"))
+    return out[-1] if out else "zapret обновлён"
 # заблокированное/замедленное — через VPN в режиме "обход" (youtube/игры/gemini вынесены в категории выше)
 BLOCKED_BASE = ["geosite:facebook", "geosite:instagram", "geosite:twitter",
                 "geosite:discord", "geosite:openai", "geosite:github", "geosite:spotify",
@@ -295,6 +332,10 @@ def full_config(main_s, mode, gemini_s=None, routes=None):
     outbounds.append({"protocol": "freedom", "tag": "frag",
                       "settings": {"fragment": {"packets": "tlshello",
                                                     "length": "50-100", "interval": "10-20"}}})
+    # отдельный outbound для YouTube: SO_MARK -> только эти пакеты попадают в NFQUEUE zapret,
+    # VPN и российские сайты nfqws не трогает вовсе
+    outbounds.append({"protocol": "freedom", "tag": "yt",
+                      "streamSettings": {"sockopt": {"mark": ZAPRET_MARK}}})
     if main_s is None:
         outbounds.append({"protocol": "freedom", "tag": "main"})
     else:
@@ -309,7 +350,7 @@ def full_config(main_s, mode, gemini_s=None, routes=None):
     for cat, doms in CATEGORIES.items():
         # YouTube идёт напрямую через zapret (обход DPI без VPN).
         # Telegram/Discord стабильнее через единственный VPN-сервер.
-        tag = "direct" if cat == "youtube" else "main"
+        tag = "yt" if cat == "youtube" else "main"
         rules.append({"type": "field", "domain": doms, "outboundTag": tag})
 
     rules.append({"type": "field", "domain": RU_DIRECT, "outboundTag": "direct"})
@@ -795,6 +836,21 @@ def page(msg="", msgok=True):
     if not servers:
         cards = '<p class=hint>Серверов нет — добавь ссылку или подписку ниже.</p>'
 
+    # zapret (обход DPI для YouTube)
+    zst = sh("systemctl is-active zapret")
+    zstrat = zapret_strategy()
+    zopts = "".join('<option value="' + k + '"' + (" selected" if k == zstrat else "") + '>' + esc(t) + '</option>'
+                    for k, t in ZAPRET_STRATEGIES)
+    zbadge = '<span class="badge">АКТИВЕН</span>' if zst == "active" else '<span class="badge" style="background:rgba(248,81,73,.16);color:#ff9d97;border-color:rgba(248,81,73,.4)">' + esc(zst) + '</span>'
+    zapret_html = ('<h2>Zapret <small style="text-transform:none;letter-spacing:0;font-weight:400">· YouTube без VPN</small></h2>'
+                   '<div class=card><div class=row><div><div class=srvname>Обход DPI ' + zbadge + '</div>'
+                   '<div class=srvaddr>nfqws видит только YouTube-трафик (mark ' + str(ZAPRET_MARK) + '), VPN и RU-сайты не трогает</div></div></div>'
+                   '<form method=post style="margin-top:10px;display:flex;flex-wrap:wrap;gap:8px;align-items:center">'
+                   '<select name="strategy" style="flex:1;min-width:180px;margin:0">' + zopts + '</select>'
+                   '<button name=zapret_set value=1>Сменить стратегию</button></form>'
+                   '<form class=inline method=post style="margin-top:8px">'
+                   '<button name=zapret_update value=1>Обновить zapret с GitHub</button></form></div>')
+
     js = job_status()
     jobhtml = ('<p class="job">' + esc(js[0]) + '</p>') if js else ""
 
@@ -883,6 +939,7 @@ ol{padding-left:20px}
 <button name=speed value=1>Тест скорости</button>
 </form>
 """ + cards + """
+""" + zapret_html + """
 <details><summary>Как настроить шлюз на устройстве</summary>
 <p>Чтобы <b>весь</b> трафик устройства шёл через VPN:</p>
 <ol>
@@ -959,6 +1016,12 @@ class H(http.server.BaseHTTPRequestHandler):
             elif data.get("speed"):
                 msg = ("Тест скорости запущен, страница обновится" if speed_all_async()
                        else "Тест скорости уже выполняется")
+            elif data.get("zapret_set"):
+                msg = "Стратегия zapret: " + set_zapret_strategy(data.get("strategy", ["general"])[0])
+            elif data.get("zapret_update"):
+                msg = ("Обновление zapret запущено, страница обновится"
+                       if apply_async("Обновляю zapret с GitHub...", zapret_update)
+                       else "Подождите: другое применение уже выполняется")
             elif data.get("cat"):
                 cat = data.get("cat", [""])[0]
                 if cat not in CATEGORIES:
