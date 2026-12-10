@@ -1,14 +1,18 @@
 [Unit]
 Description=zapret DPI bypass (YouTube)
-After=network-online.target
+After=network-online.target xray.service gw-rules.service
 Wants=network-online.target
+# не сдаваться после серии неудачных стартов (иначе YouTube остаётся без обхода)
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 ExecStart=/opt/zapret/run-zapret.sh
-ExecStopPost=/bin/sh -c "iptables -t mangle -D OUTPUT -m mark --mark 1 -p tcp --dport 443 -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null; iptables -t mangle -D OUTPUT -p tcp --dport 443 -j NFQUEUE --queue-num 200 --queue-bypass 2>/dev/null; true"
+# правило NFQUEUE при остановке не удаляем: оно переживает restart,
+# поэтому смена стратегии не рвёт YouTube. Без nfqws пакеты проходят
+# через queue-bypass и просто идут без обхода DPI.
 Restart=always
-RestartSec=3
+RestartSec=2
 
 [Install]
 WantedBy=multi-user.target

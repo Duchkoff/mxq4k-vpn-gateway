@@ -223,12 +223,42 @@ def zapret_strategy():
     except Exception:
         return "general"
 
+def _youtube_ok():
+    """Проверка YouTube через сам шлюз (xray -> outbound yt с меткой -> nfqws)."""
+    try:
+        r = subprocess.run(["curl", "-s", "-m", "8", "-o", "/dev/null", "-w", "%{http_code}",
+                            "-x", "http://127.0.0.1:10809", "https://www.youtube.com/"],
+                           capture_output=True, text=True, timeout=12)
+        return r.stdout.strip() == "200"
+    except Exception:
+        return False
+
+def _zapret_restart():
+    subprocess.run("systemctl restart zapret", shell=True, capture_output=True)
+    return sh("systemctl is-active zapret")
+
 def set_zapret_strategy(name):
     if name not in dict(ZAPRET_STRATEGIES):
         raise ValueError("неизвестная стратегия zapret")
+    old = zapret_strategy()
+    if name == old:
+        return name + " (уже выбрана)"
     open(ZAPRET_STRATEGY, "w").write(name + "\n")
     subprocess.run("systemctl restart zapret", shell=True, capture_output=True)
-    return name
+    # ждём, пока nfqws поднимется и YouTube реально откроется; иначе откат
+    for _ in range(12):
+        time.sleep(1)
+        if sh("systemctl is-active zapret") == "active" and _youtube_ok():
+            return name
+    open(ZAPRET_STRATEGY, "w").write(old + "\n")
+    subprocess.run("systemctl restart zapret", shell=True, capture_output=True)
+    raise ValueError("стратегия " + name + " не прошла проверку YouTube, вернул " + old)
+
+def restart_zapret():
+    st = _zapret_restart()
+    if st != "active":
+        raise ValueError("zapret не поднялся: " + st)
+    return "активен" if _youtube_ok() else "активен, но YouTube не отвечает"
 
 def zapret_update():
     r = subprocess.run([ZAPRET_DIR + "/update-zapret.sh"], capture_output=True, text=True, timeout=180)
@@ -847,7 +877,8 @@ def page(msg="", msgok=True):
                    '<div class=srvaddr>nfqws видит только YouTube-трафик (mark ' + str(ZAPRET_MARK) + '), VPN и RU-сайты не трогает</div></div></div>'
                    '<form method=post style="margin-top:10px;display:flex;flex-wrap:wrap;gap:8px;align-items:center">'
                    '<select name="strategy" style="flex:1;min-width:180px;margin:0">' + zopts + '</select>'
-                   '<button name=zapret_set value=1>Сменить стратегию</button></form>'
+                   '<button name=zapret_set value=1>Сменить стратегию</button>'
+                   '<button name=zapret_restart value=1>Перезапустить</button></form>'
                    '<form class=inline method=post style="margin-top:8px">'
                    '<button name=zapret_update value=1>Обновить zapret с GitHub</button></form></div>')
 
@@ -1017,7 +1048,15 @@ class H(http.server.BaseHTTPRequestHandler):
                 msg = ("Тест скорости запущен, страница обновится" if speed_all_async()
                        else "Тест скорости уже выполняется")
             elif data.get("zapret_set"):
-                msg = "Стратегия zapret: " + set_zapret_strategy(data.get("strategy", ["general"])[0])
+                name = data.get("strategy", ["general"])[0]
+                msg = ("Меняю стратегию zapret на " + name + "..." if
+                       apply_async("Меняю стратегию zapret на " + name + "...",
+                                   lambda n=name: set_zapret_strategy(n))
+                       else "Подождите: другое применение уже выполняется")
+            elif data.get("zapret_restart"):
+                msg = ("Перезапускаю zapret..." if
+                       apply_async("Перезапускаю zapret...", restart_zapret)
+                       else "Подождите: другое применение уже выполняется")
             elif data.get("zapret_update"):
                 msg = ("Обновление zapret запущено, страница обновится"
                        if apply_async("Обновляю zapret с GitHub...", zapret_update)
