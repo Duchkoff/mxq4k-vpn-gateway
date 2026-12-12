@@ -15,6 +15,8 @@ ZAPRET_STRATEGY = ZAPRET_DIR + "/strategy"
 ZAPRET_MARK = 1
 ZAPRET_STRATEGIES = [("general", "general · fakedsplit ttl=6"),
                      ("soft", "soft · fakedsplit ttl=7 (запасная)")]
+# YouTube: "zapret" — обход DPI без VPN, "vpn" — через основной VPN-сервер
+YT_MODE = "/usr/local/etc/xray/yt-mode"
 
 JOBS = {}          # job_name -> (status_text, done)
 JOBS_LOCK = threading.Lock()
@@ -266,6 +268,43 @@ def zapret_update():
     if r.returncode != 0:
         raise ValueError("обновление не удалось: " + (out[-1] if out else "?"))
     return out[-1] if out else "zapret обновлён"
+
+# ---------- YouTube: zapret или VPN ----------
+
+def get_yt_mode():
+    """'zapret' — обход DPI без VPN, 'vpn' — YouTube через основной VPN-сервер."""
+    try:
+        v = open(YT_MODE).read().strip()
+    except Exception:
+        v = "zapret"
+    return v if v in ("zapret", "vpn") else "zapret"
+
+def set_yt_mode(m):
+    if m not in ("zapret", "vpn"):
+        raise ValueError("неизвестный режим YouTube")
+    tmp = YT_MODE + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(m + "\n")
+    os.replace(tmp, YT_MODE)
+
+def apply_yt_mode(m):
+    """Сохранить режим и пересобрать конфиг xray на текущем сервере."""
+    set_yt_mode(m)
+    act, mode = get_active()
+    if act >= 0:
+        apply_server(act, mode)
+    else:
+        apply_direct()
+    # xray с большим списком домена поднимается несколько секунд — проверяем с ожиданием
+    ok = False
+    for _ in range(15):
+        if _youtube_ok():
+            ok = True
+            break
+        time.sleep(1)
+    if m == "vpn":
+        return "YouTube через VPN" + (" · проверка OK" if ok else " · проверка не прошла")
+    return "YouTube через zapret" + (" · проверка OK" if ok else " · проверка не прошла")
 # заблокированное/замедленное — через VPN в режиме "обход" (youtube/игры/gemini вынесены в категории выше)
 BLOCKED_BASE = ["geosite:facebook", "geosite:instagram", "geosite:twitter",
                 "geosite:discord", "geosite:openai", "geosite:github", "geosite:spotify",
@@ -375,12 +414,16 @@ def full_config(main_s, mode, gemini_s=None, routes=None):
     # иначе при недоступном VPN Android решит, что «нет интернета».
     rules.append({"type": "field", "domain": ANDROID_CHECK_DOMAINS, "outboundTag": "direct"})
 
-    # один VPN-сервер на всё. YouTube/Discord идут напрямую через zapret (обход DPI),
+    # один VPN-сервер на всё. YouTube — по выбранному режиму (zapret или VPN),
     # остальные заблокированные — через единственный VPN-сервер.
+    ytm = get_yt_mode()
     for cat, doms in CATEGORIES.items():
-        # YouTube идёт напрямую через zapret (обход DPI без VPN).
-        # Telegram/Discord стабильнее через единственный VPN-сервер.
-        tag = "yt" if cat == "youtube" else "main"
+        # YouTube: режим vpn имеет смысл только когда VPN включён,
+        # иначе остаётся обход DPI через zapret.
+        if cat == "youtube":
+            tag = "main" if (ytm == "vpn" and main_s is not None) else "yt"
+        else:
+            tag = "main"
         rules.append({"type": "field", "domain": doms, "outboundTag": tag})
 
     rules.append({"type": "field", "domain": RU_DIRECT, "outboundTag": "direct"})
@@ -872,9 +915,16 @@ def page(msg="", msgok=True):
     zopts = "".join('<option value="' + k + '"' + (" selected" if k == zstrat else "") + '>' + esc(t) + '</option>'
                     for k, t in ZAPRET_STRATEGIES)
     zbadge = '<span class="badge">АКТИВЕН</span>' if zst == "active" else '<span class="badge" style="background:rgba(248,81,73,.16);color:#ff9d97;border-color:rgba(248,81,73,.4)">' + esc(zst) + '</span>'
-    zapret_html = ('<h2>Zapret <small style="text-transform:none;letter-spacing:0;font-weight:400">· YouTube без VPN</small></h2>'
+    ytcur = get_yt_mode()
+    ytbtns = ('<form method=post style="margin-top:8px;display:flex;flex-wrap:wrap;gap:8px;align-items:center">'
+              '<span style="font-size:13px;color:var(--mu)">YouTube:</span>'
+              '<button name=ytmode value=zapret' + (' class=okbtn' if ytcur == "zapret" else '') + '>через zapret</button>'
+              '<button name=ytmode value=vpn' + (' class=okbtn' if ytcur == "vpn" else '') + '>через VPN</button>'
+              '<span class=srvaddr style="margin-left:2px">' + ('обход DPI' if ytcur == "zapret" else 'основной VPN-сервер') + '</span></form>')
+    zapret_html = ('<h2>Zapret <small style="text-transform:none;letter-spacing:0;font-weight:400">· YouTube: zapret или VPN</small></h2>'
                    '<div class=card><div class=row><div><div class=srvname>Обход DPI ' + zbadge + '</div>'
                    '<div class=srvaddr>nfqws видит только YouTube-трафик (mark ' + str(ZAPRET_MARK) + '), VPN и RU-сайты не трогает</div></div></div>'
+                   + ytbtns +
                    '<form method=post style="margin-top:10px;display:flex;flex-wrap:wrap;gap:8px;align-items:center">'
                    '<select name="strategy" style="flex:1;min-width:180px;margin:0">' + zopts + '</select>'
                    '<button name=zapret_set value=1>Сменить стратегию</button>'
@@ -1060,6 +1110,13 @@ class H(http.server.BaseHTTPRequestHandler):
             elif data.get("zapret_update"):
                 msg = ("Обновление zapret запущено, страница обновится"
                        if apply_async("Обновляю zapret с GitHub...", zapret_update)
+                       else "Подождите: другое применение уже выполняется")
+            elif data.get("ytmode"):
+                m = data.get("ytmode", ["zapret"])[0]
+                if m not in ("zapret", "vpn"):
+                    raise ValueError("неизвестный режим YouTube")
+                label = "Переключаю YouTube на " + ("VPN..." if m == "vpn" else "zapret...")
+                msg = (label if apply_async(label, lambda m=m: apply_yt_mode(m))
                        else "Подождите: другое применение уже выполняется")
             elif data.get("cat"):
                 cat = data.get("cat", [""])[0]
