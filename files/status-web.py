@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import subprocess, http.server, socketserver, json, urllib.parse, urllib.request, base64, os, re, uuid, socket, time, threading
+import subprocess, http.server, socketserver, json, urllib.parse, urllib.request, base64, os, re, uuid, socket, time, threading, fcntl
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 XRAY_CFG = "/usr/local/etc/xray/config.json"
@@ -17,6 +17,13 @@ ZAPRET_STRATEGIES = [("general", "general · fakedsplit ttl=6"),
                      ("soft", "soft · fakedsplit ttl=7 (запасная)")]
 # YouTube: "zapret" — обход DPI без VPN, "vpn" — через основной VPN-сервер
 YT_MODE = "/usr/local/etc/xray/yt-mode"
+# watchdog: следит, что VPN реально работает, и переключает сервер/прямой доступ
+WATCHDOG_FILE = "/usr/local/etc/xray/watchdog"   # записать 0, чтобы выключить
+WATCHDOG_INTERVAL = 30
+WATCHDOG_FAILS = 4
+WATCH_TEST_URL_FULL = "https://1.1.1.1/cdn-cgi/trace"
+WATCH_TEST_URL_BYPASS = "https://www.facebook.com/robots.txt"
+APPLY_LOCK_FILE = "/run/gateway-apply.lock"
 
 JOBS = {}          # job_name -> (status_text, done)
 JOBS_LOCK = threading.Lock()
@@ -124,18 +131,30 @@ def get_hwid():
         open(HWID_FILE, "w").write(h)
         return h
 
-def _test_and_apply(cfg):
+def _test_and_apply(cfg, plan=None):
     # A subscription refresh and a button click may overlap; serialize restarts.
+    # Also lock across processes (status-web + sub-update).
     with APPLY_LOCK:
-        tmp = XRAY_CFG + ".tmp.json"
-        with open(tmp, "w") as f:
-            json.dump(cfg, f, indent=2)
-        r = subprocess.run(["/opt/xray/xray", "run", "-test", "-c", tmp], capture_output=True, timeout=30)
-        if r.returncode != 0:
-            os.remove(tmp)
-            raise ValueError("xray не принял конфиг: " + (r.stderr.decode(errors="ignore") or r.stdout.decode(errors="ignore"))[-200:])
-        os.replace(tmp, XRAY_CFG)
-        subprocess.run("systemctl enable xray && systemctl restart xray", shell=True, capture_output=True)
+        lockf = open(APPLY_LOCK_FILE, "w")
+        try:
+            fcntl.flock(lockf, fcntl.LOCK_EX)
+            tmp = XRAY_CFG + ".tmp.json"
+            with open(tmp, "w") as f:
+                json.dump(cfg, f, indent=2)
+            r = subprocess.run(["/opt/xray/xray", "run", "-test", "-c", tmp], capture_output=True, timeout=30)
+            if r.returncode != 0:
+                os.remove(tmp)
+                raise ValueError("xray не принял конфиг: " + (r.stderr.decode(errors="ignore") or r.stdout.decode(errors="ignore"))[-200:])
+            # Validate first, then reconfigure sidecar; otherwise a bad config leaves
+            # sing-box stopped while old xray config still points at it.
+            write_singbox(plan or {})
+            os.replace(tmp, XRAY_CFG)
+            subprocess.run("systemctl enable xray && systemctl restart xray", shell=True, capture_output=True)
+        finally:
+            try:
+                fcntl.flock(lockf, fcntl.LOCK_UN)
+            finally:
+                lockf.close()
 
 # русские сервисы — ВСЕГДА напрямую (геоблоки: яндекс-музыка, банки и т.д.)
 RU_DIRECT = ["geosite:category-ru", "geosite:category-bank-ru", "geosite:tbank-ru",
@@ -410,6 +429,12 @@ def full_config(main_s, mode, gemini_s=None, routes=None):
     else:
         outbounds.append(ob_for(main_s, "main", plan))
 
+    # Внутренний DNS xray (127.0.0.1:53 -> dnsmasq/stubby) всегда напрямую.
+    # В режиме "full" дефолтный outbound — main (VPN), и без этого правила
+    # резолв доменов вне явных списков уходил на 127.0.0.1:53 удалённого
+    # VPN-сервера: каждый новый домен ждал ~4 с таймаута -> «нет интернета».
+    rules.append({"type": "field", "ip": ["127.0.0.0/8"], "outboundTag": "direct"})
+
     # Проверки связности Android — всегда напрямую, до правил категорий,
     # иначе при недоступном VPN Android решит, что «нет интернета».
     rules.append({"type": "field", "domain": ANDROID_CHECK_DOMAINS, "outboundTag": "direct"})
@@ -461,16 +486,14 @@ def apply_server(i, mode="bypass"):
     gi = find_gemini_idx(servers)
     gemini_s = servers[gi] if (gi >= 0 and gi != i) else None
     cfg, plan = full_config(servers[i], mode, gemini_s, load_routes())
-    write_singbox(plan)
-    _test_and_apply(cfg)
+    _test_and_apply(cfg, plan)
     set_active(i, mode)
     return servers[i]["name"]
 
 def apply_direct():
     """xray продолжает слушать 12345/10808/10809, но гонит трафик напрямую (без VPN)"""
     cfg, plan = full_config(None, "full", None, {c: -1 for c in CATEGORIES})
-    write_singbox(plan)
-    _test_and_apply(cfg)
+    _test_and_apply(cfg, plan)
     set_active(-1)
 
 def disconnect():
@@ -833,6 +856,154 @@ def speed_all_async():
     threading.Thread(target=job, daemon=True).start()
     return True
 
+# ---------- watchdog: восстановление связи при падении VPN ----------
+
+def watchdog_enabled():
+    try:
+        return open(WATCHDOG_FILE).read().strip() != "0"
+    except Exception:
+        return True
+
+def _http_answer(code):
+    # Любой HTTP-ответ (2xx..5xx) значит, что туннель до сервера работает;
+    # 000/пусто — сетевой таймаут/отказ.
+    return len(code) == 3 and code.isdigit()
+
+def _proxy_ok(url, timeout=10):
+    try:
+        r = subprocess.run(
+            ["curl", "-sk", "-m", str(timeout), "-o", "/dev/null",
+             "-w", "%{http_code}", "-x", "http://127.0.0.1:10809", url],
+            capture_output=True, text=True, timeout=timeout + 4)
+        return _http_answer(r.stdout.strip())
+    except Exception:
+        return False
+
+def _vpn_health_ok(mode):
+    # Проверяем именно трафик, который идёт через outbound main (VPN).
+    return _proxy_ok(WATCH_TEST_URL_BYPASS if mode == "bypass" else WATCH_TEST_URL_FULL)
+
+def _probe_server(s, idx, timeout=8):
+    """Проверить сервер реальным HTTPS-запросом через временный xray (как speed_one)."""
+    if "hy2" in s:
+        return False
+    path = "/tmp/watchdog-probe-%d-%d.json" % (idx, os.getpid())
+    try:
+        ob = ob_for(s, "probe", {})
+        frag = {"protocol": "freedom", "tag": "frag",
+                "settings": {"fragment": {"packets": "tlshello", "length": "50-100", "interval": "10-20"}}}
+        port = free_port()
+        cfg = {"log": {"loglevel": "warning"},
+               "dns": {"servers": ["127.0.0.1"]},
+               "inbounds": [{"listen": "127.0.0.1", "port": port, "protocol": "socks",
+                             "settings": {"udp": False}}],
+               "outbounds": [ob, frag],
+               "routing": {"domainStrategy": "AsIs", "rules": []}}
+        with open(path, "w") as f:
+            json.dump(cfg, f, indent=1)
+        os.chmod(path, 0o600)
+        p = subprocess.Popen(["/opt/xray/xray", "run", "-c", path],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            if not wait_port(port, 4):
+                return False
+            r = subprocess.run(["curl", "-sk", "-m", str(timeout), "-o", "/dev/null",
+                                "-w", "%{http_code}", "--socks5-hostname",
+                                "127.0.0.1:%d" % port,
+                                "https://1.1.1.1/cdn-cgi/trace"],
+                               capture_output=True, text=True, timeout=timeout + 4)
+            return _http_answer(r.stdout.strip())
+        finally:
+            p.terminate()
+            try:
+                p.wait(timeout=3)
+            except Exception:
+                p.kill()
+    except Exception:
+        return False
+    finally:
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+
+def _find_working_server(servers, exclude):
+    order = [i for i in range(len(servers)) if i != exclude and "hy2" not in servers[i]]
+    def rank(i):
+        s = servers[i]
+        good_speed = isinstance(s.get("speed"), (int, float)) and s["speed"] > 0
+        alive_ping = s.get("ping") not in (None, "", "—")
+        return (0 if good_speed else 1, 0 if alive_ping else 1, i)
+    order.sort(key=rank)
+    for start in range(0, len(order), 4):
+        batch = order[start:start + 4]
+        with ThreadPoolExecutor(max_workers=len(batch)) as ex:
+            futs = {ex.submit(_probe_server, servers[i], i): i for i in batch}
+            for f in as_completed(futs):
+                try:
+                    if f.result():
+                        return futs[f]
+                except Exception:
+                    pass
+    return -1
+
+def _watchdog_recover(act, mode):
+    servers = load_servers()
+    if 0 <= act < len(servers) and _probe_server(servers[act], act):
+        name = apply_server(act, mode)
+        msg = "VPN: переподключил " + name
+    else:
+        ni = _find_working_server(servers, act)
+        if ni >= 0:
+            name = apply_server(ni, mode)
+            msg = "VPN: сервер не отвечал, переключил на " + name
+        else:
+            apply_direct()
+            msg = "VPN: ни один сервер не отвечает, включил прямой доступ"
+    print(time.strftime("%F %T"), "watchdog:", msg, flush=True)
+    with JOBS_LOCK:
+        JOBS["apply"] = (msg, True)
+
+def watchdog_loop():
+    fails = 0
+    last_recover = 0.0
+    while True:
+        time.sleep(WATCHDOG_INTERVAL)
+        try:
+            if not watchdog_enabled():
+                fails = 0
+                continue
+            act, mode = get_active()
+            if act < 0:
+                fails = 0
+                continue
+            # не мешаем ручному применению, тесту скорости и обновлению подписки
+            if APPLY_JOB_LOCK.locked() or SPEED_JOB_LOCK.locked() or SUB_JOB_LOCK.locked():
+                continue
+            if _vpn_health_ok(mode):
+                fails = 0
+                continue
+            fails += 1
+            print(time.strftime("%F %T"), "watchdog: проверка VPN не прошла (%d/%d)" % (fails, WATCHDOG_FAILS), flush=True)
+            if fails < WATCHDOG_FAILS or time.time() - last_recover < 180:
+                continue
+            fails = 0
+            last_recover = time.time()
+            if not APPLY_JOB_LOCK.acquire(False):
+                continue
+            try:
+                with JOBS_LOCK:
+                    JOBS["apply"] = ("Проверяю VPN-серверы...", False)
+                _watchdog_recover(act, mode)
+            except Exception as e:
+                print(time.strftime("%F %T"), "watchdog error:", e, flush=True)
+                with JOBS_LOCK:
+                    JOBS["apply"] = ("Watchdog: ошибка " + str(e)[:120], True)
+            finally:
+                APPLY_JOB_LOCK.release()
+        except Exception as e:
+            print(time.strftime("%F %T"), "watchdog error:", e, flush=True)
+
 # ---------- page ----------
 
 def esc(s):
@@ -1165,4 +1336,9 @@ class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-Server(("0.0.0.0", 8080), H).serve_forever()
+def main():
+    threading.Thread(target=watchdog_loop, daemon=True).start()
+    Server(("0.0.0.0", 8080), H).serve_forever()
+
+if __name__ == "__main__":
+    main()

@@ -3,8 +3,8 @@
 import sys, time
 
 SRC = "/usr/local/bin/status-web.py"
-src = open(SRC).read().replace('Server(("0.0.0.0", 8080), H).serve_forever()', "")
-g = {}
+src = open(SRC).read()
+g = {"__name__": "status_web_lib"}
 exec(src, g)
 
 log = lambda *a: print(time.strftime("%F %T"), *a)

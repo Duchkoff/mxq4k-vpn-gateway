@@ -4,7 +4,7 @@ After=network.target
 
 [Service]
 ExecStart=/opt/xray/xray run -c /usr/local/etc/xray/config.json
-Restart=on-failure
+Restart=always
 RestartSec=3
 LimitNOFILE=102400
 
